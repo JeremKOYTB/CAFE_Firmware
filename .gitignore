@@ -1,0 +1,15 @@
+otp.bin
+seeprom.bin
+seeprom_decrypted.bin
+*.BIN
+__pycache__/
+*.py[cod]
+.wup_cache/
+.dat_cache/
+tmp_*/
+Firmware.*.zip
+Extracted.Firmware.*.zip
+release_notes.md
+release_title.txt
+script_output.log
+extracted_nand/
