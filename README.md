@@ -32,5 +32,6 @@ python3 wiiu_nand.py verify --dump-dir /path/to/nand_dump
 
 # Thx.
 
--Thx @leo__oliveira on twitter for 1.0.2U dump!
--Thx ninupdates by yellows8 for 2.x.x+! :)
+- Thx @leo__oliveira on twitter for 1.0.2U dump!
+- Thx ninupdates by yellows8 for 2.x.x+! :)
+- And a big thanks to the wii u community in general for all the tools / resources!!
