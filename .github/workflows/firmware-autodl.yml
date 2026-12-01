@@ -1,0 +1,247 @@
+name: Wii U Firmware Auto Downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Execution mode'
+        required: true
+        type: choice
+        default: 'latest'
+        options:
+          - 'latest'
+          - 'missing'
+          - 'single'
+          - 'reset'
+      version:
+        description: 'Target wave when mode is single (e.g. 5.5.5, 5.0.0-pre)'
+        required: false
+        type: string
+        default: ''
+      extract:
+        description: 'Generate Extracted.Firmware.*.zip archives'
+        required: false
+        type: boolean
+        default: true
+      update_dat:
+        description: 'Update Logiqx XML DATfile on main'
+        required: false
+        type: boolean
+        default: true
+
+concurrency:
+  group: firmware-autodl-${{ inputs.mode }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  plan_queue:
+    name: Build Queue
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      has_work: ${{ steps.plan.outputs.has_work }}
+      queue_json: ${{ steps.plan.outputs.queue_json }}
+      chunks_json: ${{ steps.plan.outputs.chunks_json }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Resolve firmware wave queue
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MODE: ${{ inputs.mode }}
+          TARGET_VERSION: ${{ inputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          EXISTING=$(gh release list -R "${{ github.repository }}" --limit 1000 --json tagName --jq '.[].tagName' || true)
+
+          if [ "$MODE" = "reset" ]; then
+            for tag in $EXISTING; do
+              gh release delete "$tag" -R "${{ github.repository }}" -y --cleanup-tag 2>/dev/null || true
+            done
+            EXISTING=""
+          fi
+
+          export EXISTING_TAGS="$EXISTING"
+          python3 - <<'PY'
+          import json
+          import os
+          from wiiu_constants import AUTHENTIC_BUILDS_BY_REGION, WAVE_METADATA, format_wave_tag, parse_fw_tuple
+
+          pre_order = {"PRE0_": 0, "PRE_": 1, "": 2}
+          wave_keys = {}
+          for builds in AUTHENTIC_BUILDS_BY_REGION.values():
+              for fw, pre, _ in builds:
+                  tag = format_wave_tag(fw, pre)
+                  wave_keys[(parse_fw_tuple(fw), pre_order[pre], tag)] = tag
+
+          ordered = [
+              {"tag": tag, "fw_date": WAVE_METADATA[tag]["date"], "m_idx": idx}
+              for idx, (_, _, tag) in enumerate(sorted(wave_keys), 1)
+          ]
+          existing = {t.strip() for t in os.environ.get("EXISTING_TAGS", "").splitlines() if t.strip()}
+          mode = os.environ["MODE"]
+          target = os.environ.get("TARGET_VERSION", "").strip()
+
+          if mode == "latest":
+              queue = ordered[-2:]
+          elif mode == "reset":
+              queue = ordered
+          elif mode == "single":
+              if not target:
+                  raise SystemExit("version input is required when mode is single")
+              match = [item for item in ordered if item["tag"] == target]
+              queue = match if match else [{"tag": target, "fw_date": "", "m_idx": 999}]
+          else:
+              queue = [item for item in ordered if item["tag"] not in existing]
+
+          chunk_size = 10
+          chunks = [queue[i : i + chunk_size] for i in range(0, len(queue), chunk_size)]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"has_work={'true' if queue else 'false'}\n")
+              fh.write(f"queue_json={json.dumps(queue, separators=(',', ':'))}\n")
+              fh.write(f"chunks_json={json.dumps(chunks, separators=(',', ':'))}\n")
+          print(f"Queued {len(queue)} wave(s) in {len(chunks)} chunk(s).")
+          PY
+
+  stage_waves:
+    name: Stage Chunk ${{ strategy.job-index }} (${{ matrix.chunk[0].tag }})
+    needs: plan_queue
+    if: needs.plan_queue.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        chunk: ${{ fromJson(needs.plan_queue.outputs.chunks_json) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Download, verify, extract, and stage waves
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIIU_COMMON_KEY: ${{ secrets.WIIU_COMMON_KEY }}
+          VWII_COMMON_KEY: ${{ secrets.VWII_COMMON_KEY }}
+          WII_COMMON_KEY: ${{ secrets.WII_COMMON_KEY }}
+          WII_KOREAN_KEY: ${{ secrets.WII_KOREAN_KEY }}
+          EXTRACT_DATA: ${{ inputs.extract }}
+          UPDATE_DAT: ${{ inputs.update_dat }}
+          MODE: ${{ inputs.mode }}
+          QUEUE_JSON: ${{ needs.plan_queue.outputs.queue_json }}
+          CHUNK_JSON: ${{ toJson(matrix.chunk) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .dat_cache
+          mkdir -p _chunk_out/build_manifests _chunk_out/dat_cache
+          mapfile -t TAGS < <(echo "$CHUNK_JSON" | jq -r '.[].tag')
+          ARGS=("--workers" "24" "--manifests-dir" "_chunk_out/build_manifests" "--after-wave-command" "bash .github/scripts/publish_wave.sh")
+          if [ "$EXTRACT_DATA" = "true" ]; then
+            ARGS+=("--extract-data")
+          fi
+          if [ "$UPDATE_DAT" = "true" ]; then
+            ARGS+=("--export-dat-cache")
+          fi
+          if [ "$MODE" = "latest" ]; then
+            ARGS+=("--verify-latest")
+          fi
+          python3 firmware_downloader.py "${TAGS[@]}" "${ARGS[@]}"
+          if [ -d ".dat_cache" ]; then
+            cp .dat_cache/*.dat _chunk_out/dat_cache/ 2>/dev/null || true
+          fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chunk-${{ strategy.job-index }}
+          path: _chunk_out/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  publish_and_finalize:
+    name: Publish Releases & Consolidate DAT
+    needs: [plan_queue, stage_waves]
+    if: always() && !cancelled() && needs.plan_queue.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: chunk-*
+          path: _merged
+          merge-multiple: true
+
+      - name: Merge manifests, publish releases, and update DAT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          QUEUE_JSON: ${{ needs.plan_queue.outputs.queue_json }}
+          UPDATE_DAT: ${{ inputs.update_dat }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build_manifests .dat_cache
+          cp _merged/build_manifests/*.tsv build_manifests/ 2>/dev/null || true
+          cp _merged/dat_cache/*.dat .dat_cache/ 2>/dev/null || true
+
+          echo "$QUEUE_JSON" | jq -r '.[].tag' | while read -r TAG; do
+            gh release edit "$TAG" --draft=false -R "${{ github.repository }}" < /dev/null || true
+            rm -f release_notes.md release_title.txt
+            if python3 firmware_downloader.py "$TAG" --finalize-notes < /dev/null; then
+              TITLE=$(head -n 1 release_title.txt | tr -d '\r')
+              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md -R "${{ github.repository }}" < /dev/null || true
+            fi
+          done
+
+          if [ "$UPDATE_DAT" = "true" ] && ls .dat_cache/*.dat > /dev/null 2>&1; then
+            python3 firmware_downloader.py --consolidate-dat-cache
+          fi
+
+          rm -rf .dat_cache _merged release_notes.md release_title.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          LATEST_DAT=$(ls -t Nintendo*Wii\ U\ Firmware*.dat 2>/dev/null | head -n 1 || true)
+          if [ -n "$LATEST_DAT" ]; then
+            git ls-files "Nintendo*.dat" | grep -v -F "$LATEST_DAT" | xargs -r git rm -f 2>/dev/null || true
+            git add "$LATEST_DAT"
+          fi
+          git add build_manifests/
+
+          if git diff --staged --quiet; then
+            exit 0
+          fi
+          git commit -m "Update manifests and Wii U DATfile [skip ci]"
+          git push origin HEAD:main

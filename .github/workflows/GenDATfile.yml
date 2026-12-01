@@ -1,0 +1,81 @@
+name: Generate & Sync Wii U DATfile
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'DAT synchronization mode'
+        required: true
+        default: 'sync_latest'
+        type: choice
+        options:
+          - 'sync_latest'
+          - 'sync_releases'
+          - 'rebuild_from_zips'
+
+concurrency:
+  group: gen-dat-${{ inputs.mode }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build_dat:
+    name: Update Wii U DATfile
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Build or sync Logiqx XML DATfile
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIIU_COMMON_KEY: ${{ secrets.WIIU_COMMON_KEY }}
+          VWII_COMMON_KEY: ${{ secrets.VWII_COMMON_KEY }}
+          WII_COMMON_KEY: ${{ secrets.WII_COMMON_KEY }}
+          WII_KOREAN_KEY: ${{ secrets.WII_KOREAN_KEY }}
+          MODE: ${{ inputs.mode }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "sync_latest" ]; then
+            python3 firmware_downloader.py --sync-latest
+          elif [ "$MODE" = "sync_releases" ]; then
+            python3 firmware_downloader.py --sync-releases
+          else
+            TAGS=$(gh release list -L 1000 --json tagName --jq '.[].tagName')
+            for TAG in $TAGS; do
+              gh release download "$TAG" -p "Firmware.*.zip" --clobber 2>/dev/null || true
+            done
+            python3 firmware_downloader.py --dat-from-zips
+            rm -f Firmware.*.zip
+          fi
+
+      - name: Commit updated DATfile
+        shell: bash
+        run: |
+          set -euo pipefail
+          LATEST_DAT=$(ls -t Nintendo*Wii\ U\ Firmware*.dat 2>/dev/null | head -n 1 || true)
+          if [ -z "$LATEST_DAT" ]; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git ls-files "Nintendo*.dat" | grep -v -F "$LATEST_DAT" | xargs -r git rm -f 2>/dev/null || true
+          git add "$LATEST_DAT"
+          if git diff --staged --quiet; then
+            exit 0
+          fi
+          git commit -m "Update Nintendo Wii U Firmware DATfile [skip ci]"
+          git push origin HEAD:main

@@ -1,0 +1,220 @@
+name: Wii U Firmware Verify & Fix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.py'
+      - 'manifests/**'
+      - 'build_manifests/**'
+      - 'requirements.txt'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Release tag to verify (e.g. 5.5.6, 1.0.2, or ALL)'
+        required: true
+        type: string
+        default: 'ALL'
+      redownload:
+        description: 'Redownload archives from NUS instead of inspecting release assets'
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: verify-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: write
+
+jobs:
+  repo_integrity:
+    name: Validate Constants & Manifests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Verify modules and console manifest
+        run: |
+          python3 -c "import wiiu_constants, wiiu_crypto_nus, wiiu_latest, wiiu_manifests, wiiu_nand, wiiu_packager_dat, wiiu_verify_extract"
+          python3 verify_firmware_manifest.py check --manifest manifests/1.0.2U.manifest
+
+  prepare_matrix:
+    name: Build Verification Chunks
+    if: github.event_name == 'workflow_dispatch'
+    needs: repo_integrity
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tags_json: ${{ steps.set-matrix.outputs.tags_json }}
+      chunks_json: ${{ steps.set-matrix.outputs.chunks_json }}
+    steps:
+      - id: set-matrix
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ inputs.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$TARGET" = "ALL" ]; then
+            TAGS=$(gh release list -R "${{ github.repository }}" -L 1000 --json tagName --jq '[.[].tagName]')
+          else
+            TAGS=$(jq -nc --arg tag "$TARGET" '[$tag]')
+          fi
+          if [ "$(echo "$TAGS" | jq 'length')" -eq 0 ]; then
+            echo "ERROR: No tags found to verify."
+            exit 1
+          fi
+          CHUNKS=$(echo "$TAGS" | jq -c '. as $t | [range(0; length; 12) | $t[.:(. + 12)]]')
+          echo "tags_json=$TAGS" >> "$GITHUB_OUTPUT"
+          echo "chunks_json=$CHUNKS" >> "$GITHUB_OUTPUT"
+
+  verify_releases:
+    name: Verify Chunk ${{ strategy.job-index }} (${{ matrix.chunk[0] }})
+    if: github.event_name == 'workflow_dispatch'
+    needs: prepare_matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        chunk: ${{ fromJson(needs.prepare_matrix.outputs.chunks_json) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Verify, extract, and update releases in chunk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIIU_COMMON_KEY: ${{ secrets.WIIU_COMMON_KEY }}
+          VWII_COMMON_KEY: ${{ secrets.VWII_COMMON_KEY }}
+          WII_COMMON_KEY: ${{ secrets.WII_COMMON_KEY }}
+          WII_KOREAN_KEY: ${{ secrets.WII_KOREAN_KEY }}
+          REDOWNLOAD: ${{ inputs.redownload }}
+          CHUNK_JSON: ${{ toJson(matrix.chunk) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _chunk_out/build_manifests _chunk_out/dat_cache
+          mapfile -t TAGS < <(echo "$CHUNK_JSON" | jq -r '.[]')
+
+          for TAG in "${TAGS[@]}"; do
+            rm -f Firmware.*.zip Extracted.Firmware.*.zip release_notes.md release_title.txt
+            gh release download "$TAG" -p "Firmware.*.zip" --clobber 2>/dev/null || true
+            FW_COUNT=$(find . -maxdepth 1 -name 'Firmware.*.zip' | wc -l)
+
+            CMD_ARGS=("$TAG" "--extract-data" "--export-dat-cache" "--manifests-dir" "_chunk_out/build_manifests")
+            if [ "$FW_COUNT" -gt 0 ] && [ "$REDOWNLOAD" != "true" ]; then
+              CMD_ARGS+=("--local")
+            fi
+            python3 firmware_downloader.py "${CMD_ARGS[@]}"
+
+            TITLE=$(head -n 1 release_title.txt | tr -d '\r')
+            gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md
+
+            if [ "$FW_COUNT" -eq 0 ] || [ "$REDOWNLOAD" = "true" ]; then
+              for fzip in Firmware.*.zip; do
+                [ -f "$fzip" ] && gh release upload "$TAG" "$fzip" --clobber
+              done
+            fi
+            for ezip in Extracted.Firmware.*.zip; do
+              [ -f "$ezip" ] && gh release upload "$TAG" "$ezip" --clobber
+            done
+
+            if [ -f ".dat_cache/${TAG}.dat" ]; then
+              cp ".dat_cache/${TAG}.dat" "_chunk_out/dat_cache/"
+            fi
+            rm -f Firmware.*.zip Extracted.Firmware.*.zip release_notes.md release_title.txt
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: verify-chunk-${{ strategy.job-index }}
+          path: _chunk_out/
+          retention-days: 1
+          if-no-files-found: ignore
+
+  finalize_and_consolidate:
+    name: Finalize Notes & Consolidate DAT
+    if: always() && !cancelled() && github.event_name == 'workflow_dispatch'
+    needs: [prepare_matrix, verify_releases]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: verify-chunk-*
+          path: _merged
+          merge-multiple: true
+
+      - name: Refresh notes and commit consolidated DAT
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAGS_JSON: ${{ needs.prepare_matrix.outputs.tags_json }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build_manifests .dat_cache
+          cp _merged/build_manifests/*.tsv build_manifests/ 2>/dev/null || true
+          cp _merged/dat_cache/*.dat .dat_cache/ 2>/dev/null || true
+
+          echo "$TAGS_JSON" | jq -r '.[]' | while read -r TAG; do
+            rm -f release_notes.md release_title.txt
+            if python3 firmware_downloader.py "$TAG" --finalize-notes < /dev/null; then
+              TITLE=$(head -n 1 release_title.txt | tr -d '\r')
+              gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md -R "${{ github.repository }}" < /dev/null || true
+            fi
+          done
+
+          if ls .dat_cache/*.dat > /dev/null 2>&1; then
+            python3 firmware_downloader.py --consolidate-dat-cache
+          fi
+
+          rm -rf .dat_cache _merged release_notes.md release_title.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          LATEST_DAT=$(ls -t Nintendo*Wii\ U\ Firmware*.dat 2>/dev/null | head -n 1 || true)
+          if [ -n "$LATEST_DAT" ]; then
+            git ls-files "Nintendo*.dat" | grep -v -F "$LATEST_DAT" | xargs -r git rm -f 2>/dev/null || true
+            git add "$LATEST_DAT"
+          fi
+          git add build_manifests/
+
+          if git diff --staged --quiet; then
+            exit 0
+          fi
+          git commit -m "Consolidate manifests and Wii U DATfile [skip ci]"
+          git push origin HEAD:main
