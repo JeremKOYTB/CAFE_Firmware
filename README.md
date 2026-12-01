@@ -29,3 +29,8 @@ python3 firmware_downloader.py --dat-from-zips
 python3 verify_firmware_manifest.py check --manifest manifests/1.0.2U.manifest --nus
 python3 wiiu_nand.py verify --dump-dir /path/to/nand_dump
 ```
+
+# Thx.
+
+Thx @leo__oliveira on twitter for 1.0.2U dump!
+Thx ninupdates by yellows8 for 2.x.x+! :)
